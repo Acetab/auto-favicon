@@ -57,13 +57,12 @@ complete marketplace payload in `dist/`.
 - GitHub Actions run `30622377454` published v0.5.7 from `502640a`; the
   12-entry online package has SHA-256
   `4671E5CE60338E7579D8D8625A203DC1621500F1BBF50EA72EF5E31A28CBED51`.
-- GitHub Actions run `30605537368` published v0.5.6 from `9b91217`; the online
-  package, README image references, and reviewed PNG hashes were verified.
-- v0.5.5 added the before/after preview, clearer custom-icon selection, and
-  candidate icon metadata.
-- v0.5.4 fixed first-run caching in a clean workspace and passed real SiYuan
-  validation.
+- The SiYuan Bazaar stage currently indexes v0.5.7 with the same package hash.
+- Known pending issue: a cached NoCode route keeps its `pathPrefix`, but cache
+  management can reuse the sanitized domain-root `targetUrl` when the original
+  link is absent from the current document. Preserve the route path when fixing
+  refresh-all and single-entry refresh behavior, then validate in real SiYuan.
 - The release package uses forward-slash ZIP entry paths.
 - Missing plugin data can load as an empty string. Normalize loaded settings and
   cache values to plain objects before using them.
-- Before future delivery, rerun both validation commands above.
+- Before future delivery, rerun the commands above.

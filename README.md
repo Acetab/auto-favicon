@@ -85,7 +85,7 @@ A website may publish several icons whose sharpness, padding, and borders vary b
 - Upload a local image.
 - Enter a directly accessible image URL.
 
-A manually selected icon is pinned locally and is not replaced by normal refreshes, cache expiration, or **Clear all cache**. Office-platform icons can be pinned to the current route type, the whole domain, or a parent domain and its subdomains. Select **Restore automatic retrieval** when you want the plugin to choose again.
+A manually selected icon is pinned locally and is not replaced by normal refreshes, cache expiration, or **Clear all cache**. Adapted route types can be pinned to the current type, the whole domain, or a parent domain and its subdomains. Select **Restore automatic retrieval** when you want the plugin to choose again.
 
 ## Working with Link Icon
 
