@@ -55,6 +55,9 @@ complete marketplace payload in `dist/`.
 - As of 2026-08-19, v0.5.8 is the current maintenance release. It aligns the
   v0.5.7 privacy/route documentation and locks the patched Nano ID 3.3.18 build
   dependency without changing plugin runtime behavior.
+- GitHub Actions run `32232935363` published v0.5.8 from `3f2d520`; the
+  12-entry online package has SHA-256
+  `E923C97549EF11E457D479B3C091C78E7DFCB1E1521FF0FFCFD71BEEC658985D`.
 - Known pending issue: a cached NoCode route keeps its `pathPrefix`, but cache
   management can reuse the sanitized domain-root `targetUrl` when the original
   link is absent from the current document. Preserve the route path when fixing
