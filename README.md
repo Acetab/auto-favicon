@@ -126,15 +126,14 @@ The idea of displaying icons before links and the original need for this plugin 
 
 ## Recent updates
 
+### 0.5.8
+
+- Align the privacy and route-scoped pinning documentation with the behavior already shipped in v0.5.7.
+- Update the build lockfile to the patched Nano ID 3.3.18 dependency; plugin runtime behavior is unchanged.
+
 ### 0.5.7
 
 - Keep public NoCode deployments on shared hosting domains in separate route-scoped caches and discover each app's declared favicon.
 - Probe common root icon files such as `/favicon.svg`, `/favicon.png`, and `/apple-touch-icon.png` before falling back to `/favicon.ico` or third-party services.
-
-### 0.5.6
-
-- Stop visiting document-specific paths by default, with an explicit setting and one-time action for page-specific discovery.
-- Cache and display stable route types separately for Tencent Docs, Feishu/Lark, and Google Docs.
-- Add pause automatic retrieval, parent-domain fallback, and type-scoped pinned icons.
 
 See [GitHub Releases](https://github.com/Acetab/auto-favicon/releases) for the complete version history.

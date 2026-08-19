@@ -126,15 +126,14 @@ Auto Favicon 自动为思源中的 HTTP/HTTPS 网页链接获取、显示并在�
 
 ## 最近更新
 
+### 0.5.8
+
+- 使隐私说明和路径类型固定图标说明与 v0.5.7 已发布的实际行为保持一致。
+- 将构建锁文件更新到已修复的 Nano ID 3.3.18；插件运行行为不变。
+
 ### 0.5.7
 
 - 对共享托管域名下的 NoCode 公开部署站点分别建立路径缓存，并发现各应用自行声明的 favicon。
 - 在回退到 `/favicon.ico` 或第三方服务前，补充探测 `/favicon.svg`、`/favicon.png` 和 `/apple-touch-icon.png` 等常见根目录图标。
-
-### 0.5.6
-
-- 默认不访问具体文档路径，并为页面专属探测增加明确开关和一次性授权。
-- 腾讯文档、飞书/Lark、Google Docs 可按稳定路径类型分别缓存和显示图标。
-- 新增暂停自动获取、上级域名兜底和按类型固定图标。
 
 完整版本历史请查看 [GitHub Releases](https://github.com/Acetab/auto-favicon/releases)。

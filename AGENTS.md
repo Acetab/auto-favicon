@@ -52,12 +52,9 @@ complete marketplace payload in `dist/`.
 
 ## Current status
 
-- As of 2026-07-31, v0.5.7 is the current release. It separates public NoCode
-  deployments by route and probes common root SVG/PNG favicon files.
-- GitHub Actions run `30622377454` published v0.5.7 from `502640a`; the
-  12-entry online package has SHA-256
-  `4671E5CE60338E7579D8D8625A203DC1621500F1BBF50EA72EF5E31A28CBED51`.
-- The SiYuan Bazaar stage currently indexes v0.5.7 with the same package hash.
+- As of 2026-08-19, v0.5.8 is the current maintenance release. It aligns the
+  v0.5.7 privacy/route documentation and locks the patched Nano ID 3.3.18 build
+  dependency without changing plugin runtime behavior.
 - Known pending issue: a cached NoCode route keeps its `pathPrefix`, but cache
   management can reuse the sanitized domain-root `targetUrl` when the original
   link is absent from the current document. Preserve the route path when fixing
