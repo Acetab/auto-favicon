@@ -43,7 +43,7 @@ declare module "siyuan" {
     setting?: Setting;
     i18n: Record<string, any>;
     loadData<T = any>(name: string): Promise<T>;
-    saveData(name: string, data: unknown): Promise<void>;
+    saveData(name: string, data: unknown): Promise<{ code: number; msg?: string }>;
     addTopBar(options: {
       icon: string;
       title: string;

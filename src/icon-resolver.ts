@@ -20,6 +20,7 @@ type Candidate = {
 export type ResolvedIcon = {
   blob: Blob;
   source: string;
+  temporary?: boolean;
 };
 
 export type ResolvedIconCandidate = ResolvedIcon & {
@@ -49,6 +50,7 @@ export type ResolverOptions = {
   monogramStyle?: MonogramStyle;
   scope?: LinkScope;
   allowFullPageDiscovery?: boolean;
+  signal?: AbortSignal;
 };
 
 const MAX_ICON_BYTES = 2 * 1024 * 1024;
@@ -57,51 +59,81 @@ const MAX_CANDIDATE_RESULTS = 8;
 const MAX_PARENT_CANDIDATE_RESULTS = 3;
 const COMMON_SECOND_LEVEL_DOMAINS = new Set(["ac", "co", "com", "edu", "gov", "net", "org"]);
 
-export async function resolveBestIcon(targetUrl: string, options: ResolverOptions): Promise<ResolvedIcon | null> {
+type Probe = {
+  signal: AbortSignal;
+  allowedHosts?: Set<string>;
+  transient: boolean;
+};
+
+async function withProbe<T>(targetUrl: string, options: ResolverOptions, task: (probe: Probe) => Promise<T>) {
+  const domain = new URL(targetUrl).hostname;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = window.setTimeout(abort, 25_000);
+  options.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    if (options.signal?.aborted) abort();
+    return await task({
+      signal: controller.signal,
+      transient: false,
+      allowedHosts: options.mode === "direct" ? new Set([domain, parentDomainOf(domain) ?? domain]) : undefined,
+    });
+  } finally {
+    abort();
+    window.clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abort);
+  }
+}
+
+export function resolveBestIcon(targetUrl: string, options: ResolverOptions): Promise<ResolvedIcon | null> {
+  return withProbe(targetUrl, options, (probe) => resolveWithDeadline(targetUrl, options, probe));
+}
+
+async function resolveWithDeadline(targetUrl: string, options: ResolverOptions, probe: Probe): Promise<ResolvedIcon | null> {
   const target = new URL(targetUrl);
   const domain = target.hostname.toLowerCase();
   if (!isSafePublicTarget(target)) return null;
   const seen = new Set<string>();
   const scope = options.scope;
+  const resolve = (candidates: Candidate[]) => resolveCandidateGroup(candidates, seen, probe);
   if (options.allowFullPageDiscovery) {
-    const pageResolved = await resolveCandidateGroup(await discoverPageIcons(target, target), seen);
+    const pageResolved = await resolve(await discoverPageIcons(target, target, probe));
     if (pageResolved) return pageResolved;
   }
   if (scope?.platformIconUrl) {
-    const platformResolved = await resolveCandidateGroup([{
+    const platformResolved = await resolve([{
       url: scope.platformIconUrl,
       score: 200,
       source: scope.platformIconSource ?? "platform type icon",
-    }], seen);
+    }]);
     if (platformResolved) return platformResolved;
   }
   const rootTarget = new URL(`${target.protocol}//${domain}/`);
-  const rootResolved = await resolveCandidateGroup(await firstPartyCandidates(rootTarget), seen);
+  const rootResolved = await resolve(await firstPartyCandidates(rootTarget, "", probe));
   if (rootResolved) return rootResolved;
   const parentDomain = parentDomainOf(domain);
   if (parentDomain) {
     const parentTarget = new URL(`${target.protocol}//${parentDomain}/`);
-    const parentResolved = await resolveCandidateGroup(
-      await firstPartyCandidates(parentTarget, parentSourcePrefix(parentDomain)),
-      seen,
-    );
+    const parentResolved = await resolve(await firstPartyCandidates(parentTarget, parentSourcePrefix(parentDomain), probe));
     if (parentResolved) return parentResolved;
   }
-  const providerResolved = await resolveCandidateGroup(providerCandidates(domain, options), seen);
+  const providerResolved = await resolve(providerCandidates(domain, options));
   if (providerResolved) return providerResolved;
   if (parentDomain) {
-    const parentProvider = await resolveCandidateGroup(
-      providerCandidates(parentDomain, options, parentSourcePrefix(parentDomain)),
-      seen,
-    );
+    const parentProvider = await resolve(providerCandidates(parentDomain, options, parentSourcePrefix(parentDomain)));
     if (parentProvider) return parentProvider;
   }
+  if (options.signal?.aborted) return null;
   return options.fallback === "monogram"
-    ? { blob: createMonogram(domain, options.monogramStyle), source: "generated monogram" }
+    ? { blob: createMonogram(domain, options.monogramStyle), source: "generated monogram", temporary: probe.transient || probe.signal.aborted }
     : null;
 }
 
 export async function discoverIconCandidates(targetUrl: string, options: ResolverOptions): Promise<ResolvedIconCandidate[]> {
+  return withProbe(targetUrl, options, (probe) => collectCandidates(targetUrl, options, probe));
+}
+
+async function collectCandidates(targetUrl: string, options: ResolverOptions, probe: Probe): Promise<ResolvedIconCandidate[]> {
   const target = new URL(targetUrl);
   const domain = target.hostname.toLowerCase();
   if (!isSafePublicTarget(target)) return [];
@@ -109,7 +141,7 @@ export async function discoverIconCandidates(targetUrl: string, options: Resolve
   const rootTarget = new URL(`${target.protocol}//${domain}/`);
   const exactCandidates: Candidate[] = [];
   if (options.allowFullPageDiscovery) {
-    exactCandidates.push(...(await discoverPageIcons(target, target)).map((candidate) => ({
+    exactCandidates.push(...(await discoverPageIcons(target, target, probe)).map((candidate) => ({
       ...candidate,
       score: candidate.score + 500,
     })));
@@ -121,10 +153,10 @@ export async function discoverIconCandidates(targetUrl: string, options: Resolve
       source: scope.platformIconSource ?? "platform type icon",
     });
   }
-  exactCandidates.push(...await firstPartyCandidates(rootTarget), ...providerCandidates(domain, options));
+  exactCandidates.push(...await firstPartyCandidates(rootTarget, "", probe), ...providerCandidates(domain, options));
   const parentDomain = parentDomainOf(domain);
   const parentCandidates = parentDomain ? [
-    ...await firstPartyCandidates(new URL(`${target.protocol}//${parentDomain}/`), parentSourcePrefix(parentDomain)),
+    ...await firstPartyCandidates(new URL(`${target.protocol}//${parentDomain}/`), parentSourcePrefix(parentDomain), probe),
     ...providerCandidates(parentDomain, options, parentSourcePrefix(parentDomain)),
   ] : [];
   const seenUrls = new Set<string>();
@@ -134,12 +166,14 @@ export async function discoverIconCandidates(targetUrl: string, options: Resolve
     MAX_CANDIDATE_RESULTS,
     seenUrls,
     seenContent,
+    probe,
   );
   const parentResults = await validateCandidateGroup(
     parentCandidates,
     MAX_PARENT_CANDIDATE_RESULTS,
     seenUrls,
     seenContent,
+    probe,
   );
   return [
     ...exactResults.slice(0, MAX_CANDIDATE_RESULTS - parentResults.length),
@@ -157,12 +191,23 @@ export function parentDomainOf(domain: string) {
   return parent.join(".");
 }
 
-async function resolveCandidateGroup(candidates: Candidate[], seen: Set<string>) {
-  for (const candidate of candidates.sort((a, b) => b.score - a.score)) {
-    if (seen.has(candidate.url)) continue;
-    seen.add(candidate.url);
-    const blob = await downloadAndValidate(candidate.url);
-    if (blob) return { blob, source: candidate.source };
+async function resolveCandidateGroup(candidates: Candidate[], seen: Set<string>, probe: Probe) {
+  const sorted = candidates.sort((a, b) => b.score - a.score).filter(({ url }) => {
+    if (seen.has(url)) return false;
+    seen.add(url);
+    return true;
+  });
+  // Only pair common root probes. Preserve priority even if the second
+  // response arrives first, and never speculate across provider groups.
+  for (let i = 0; i < sorted.length && !probe.signal.aborted;) {
+    const pair = sorted[i].source.includes("root ") && sorted[i + 1]?.source.includes("root ");
+    const group = sorted.slice(i, i + (pair ? 2 : 1));
+    i += group.length;
+    const results = group.map(({ url }) => downloadAndValidate(url, probe).catch(() => null));
+    for (const [index, pending] of results.entries()) {
+      const blob = await pending;
+      if (blob) return { blob, source: group[index].source };
+    }
   }
   return null;
 }
@@ -172,14 +217,15 @@ async function validateCandidateGroup(
   limit: number,
   seenUrls: Set<string>,
   seenContent: Set<string>,
+  probe: Probe,
 ) {
   const results: ResolvedIconCandidate[] = [];
   let attempts = 0;
   for (const candidate of candidates.sort((a, b) => b.score - a.score)) {
     if (seenUrls.has(candidate.url)) continue;
     seenUrls.add(candidate.url);
-    if (attempts++ >= MAX_CANDIDATE_ATTEMPTS) break;
-    const blob = await downloadAndValidate(candidate.url);
+    if (probe.signal.aborted || attempts++ >= MAX_CANDIDATE_ATTEMPTS) break;
+    const blob = await downloadAndValidate(candidate.url, probe);
     if (!blob) continue;
     const fingerprint = await blobFingerprint(blob);
     if (seenContent.has(fingerprint)) continue;
@@ -190,15 +236,15 @@ async function validateCandidateGroup(
   return results;
 }
 
-export async function resolveIconUrl(iconUrl: string): Promise<ResolvedIcon | null> {
+export async function resolveIconUrl(iconUrl: string, signal?: AbortSignal): Promise<ResolvedIcon | null> {
   const url = new URL(iconUrl);
   if (!isSafePublicTarget(url)) return null;
-  const blob = await downloadAndValidate(url.href);
+  const blob = await downloadAndValidate(url.href, signal ? { signal, transient: false } : undefined);
   return blob ? { blob, source: "custom URL" } : null;
 }
 
-async function firstPartyCandidates(target: URL, sourcePrefix = "") {
-  const candidates = await discoverPageIcons(target, target);
+async function firstPartyCandidates(target: URL, sourcePrefix: string, probe: Probe) {
+  const candidates = await discoverPageIcons(target, target, probe);
   candidates.push(
     { url: new URL("/favicon.svg", target.origin).href, score: 30, source: "root favicon.svg" },
     { url: new URL("/favicon.png", target.origin).href, score: 20, source: "root favicon.png" },
@@ -219,8 +265,8 @@ async function blobFingerprint(blob: Blob) {
   return `${blob.type}:${blob.size}:${hash >>> 0}`;
 }
 
-async function discoverPageIcons(target: URL, requestedTarget: URL): Promise<Candidate[]> {
-  const page = await forward(target.href, "text", "text/html");
+async function discoverPageIcons(target: URL, requestedTarget: URL, probe: Probe): Promise<Candidate[]> {
+  const page = await forward(target.href, "text", "text/html", 4000, probe);
   if (!page || page.status < 200 || page.status >= 300 || !page.body) return [];
   if (isAuthenticationRedirect(requestedTarget, page.url)) return [];
 
@@ -250,7 +296,7 @@ async function discoverPageIcons(target: URL, requestedTarget: URL): Promise<Can
   if (manifestLink) {
     try {
       const manifestUrl = new URL(manifestLink.getAttribute("href")!, baseUrl).href;
-      candidates.push(...await discoverManifestIcons(manifestUrl));
+      candidates.push(...await discoverManifestIcons(manifestUrl, probe));
     } catch {
       // Ignore malformed manifest URLs.
     }
@@ -258,8 +304,8 @@ async function discoverPageIcons(target: URL, requestedTarget: URL): Promise<Can
   return candidates;
 }
 
-async function discoverManifestIcons(manifestUrl: string): Promise<Candidate[]> {
-  const response = await forward(manifestUrl, "text", "application/manifest+json");
+async function discoverManifestIcons(manifestUrl: string, probe: Probe): Promise<Candidate[]> {
+  const response = await forward(manifestUrl, "text", "application/manifest+json", 4000, probe);
   if (!response || response.status < 200 || response.status >= 300) return [];
   if (isAuthenticationRedirect(new URL(manifestUrl), response.url)) return [];
   try {
@@ -351,7 +397,7 @@ function providerName(preset: Exclude<ProviderPreset, "auto">) {
   return "custom favicon service";
 }
 
-function createMonogram(domain: string, style?: MonogramStyle) {
+export function createMonogram(domain: string, style?: MonogramStyle) {
   const requestedLetter = style?.letter?.trim();
   const letter = escapeXml((requestedLetter
     ? Array.from(requestedLetter)[0]
@@ -391,12 +437,13 @@ function escapeXml(value: string) {
   })[character]!);
 }
 
-async function downloadAndValidate(url: string): Promise<Blob | null> {
+async function downloadAndValidate(url: string, probe?: Probe): Promise<Blob | null> {
+  if (probe?.signal.aborted) return null;
   if (url.startsWith("data:image/")) {
     const blob = dataUrlToBlob(url);
     return blob && await isDecodableImage(blob) ? blob : null;
   }
-  const response = await forward(url, "base64", "application/octet-stream", 5000);
+  const response = await forward(url, "base64", "application/octet-stream", probe ? 3000 : 5000, probe);
   if (!response || response.status < 200 || response.status >= 300 || !response.body) return null;
   if (isAuthenticationRedirect(new URL(url), response.url)) return null;
   try {
@@ -436,15 +483,21 @@ async function forward(
   responseEncoding: "text" | "base64",
   contentType: string,
   timeout = 8000,
+  probe?: Probe,
 ): Promise<ForwardData | null> {
   try {
+    const target = new URL(url);
+    if (probe?.signal.aborted || !isSafePublicTarget(target)) return null;
+    if (probe?.allowedHosts && !probe.allowedHosts.has(target.hostname)) return null;
     const response = await fetch("/api/network/forwardProxy", {
+      signal: probe?.signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url,
         method: "GET",
         timeout,
+        redirect: probe?.allowedHosts ? false : undefined,
         contentType,
         headers: [
           { "User-Agent": "Mozilla/5.0 (compatible; SiYuan Auto Favicon/0.3)" },
@@ -456,8 +509,12 @@ async function forward(
       }),
     });
     const envelope = await response.json() as ForwardEnvelope;
-    return response.ok && envelope.code === 0 && envelope.data ? envelope.data : null;
+    const data = response.ok && envelope.code === 0 ? envelope.data : undefined;
+    if (probe && (!data || data.status >= 500 || data.status === 408 || data.status === 429)) probe.transient = true;
+    if (probe?.allowedHosts && data?.url && !probe.allowedHosts.has(new URL(data.url).hostname)) return null;
+    return data ?? null;
   } catch {
+    if (probe) probe.transient = true;
     return null;
   }
 }
@@ -483,10 +540,11 @@ function dataUrlToBlob(url: string): Blob | null {
 }
 
 function isSafePublicTarget(url: URL) {
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$|\.$/g, "");
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false;
-  if (host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return false;
+  if (host.includes(":") && (host === "::1" || host === "::" || /^(?:f[cd]|fe[89ab])/.test(host))) return false;
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!ipv4) return true;
   const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];

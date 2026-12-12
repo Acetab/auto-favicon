@@ -112,6 +112,8 @@ export function scopeFromCacheKey(key: string, domainHint?: string, pathPrefix?:
 
 export function safePageDiscoveryUrl(value: string) {
   const url = new URL(value);
+  url.username = "";
+  url.password = "";
   url.search = "";
   url.hash = "";
   return url.href;

@@ -64,9 +64,9 @@ Opening a document scans its web links, but a fresh cached icon is loaded locall
 
 - Default lifetime: 30 days.
 - Enter `0` to keep icons until they are manually cleared.
-- Generated monograms follow the same lifetime.
-- Failed domains are paused for 10 minutes during the current plugin session.
-- A failed manual refresh keeps the previous working icon.
+- Temporary monograms retry after 10 minutes on network failures, timeouts, rate limits or server errors. When checks complete without a usable icon, the next check uses the longer of 90 days and the configured lifetime. Setting `0` disables both scheduled checks. Style changes regenerate only affected monograms locally.
+- Failed requests pause automatic retries for 10 minutes, including across restarts. The plugin stores cache keys and failure times in `favicon-retries.json` without the original links. Manual refresh bypasses the cooldown.
+- Expired icons in open documents refresh in the background. Both automatic and manual refreshes keep the previous icon until the replacement is verified and saved. A generated monogram never replaces an existing real icon.
 - Manually selected icons are pinned locally until automatic retrieval is restored; normal cache clearing and expiration do not remove them.
 - Icon files: `workspace/data/public/auto-favicon/`.
 - Cache index: `favicon-cache.json`, managed through SiYuan plugin storage. Normal entries retain only the domain; adapted-platform entries may also retain stable routes such as `doc`, `sheet`, `base`, or a public NoCode deployment identifier, never query parameters, fragments, or titles.
@@ -104,7 +104,7 @@ Pinned custom icons follow the same display strategy: Smart Fill still yields to
 
 - **Standard Network:** Current and valid parent domains plus the selected favicon service; no Google or DuckDuckGo requests.
 - **Proxy Network:** Adds Google and DuckDuckGo for maximum coverage.
-- **Direct Website Only:** Contacts only current and valid parent domains, then uses a local fallback if needed.
+- **Direct Website Only** limits automatic retrieval and candidate discovery to the current and valid parent domains. It skips external CDNs, manifests and icons and does not follow redirects. This may reduce the available candidates. A manually entered image URL is fetched as requested.
 
 Automatic retrieval does not visit paths containing document IDs by default. Platform types are classified locally; to distinguish public NoCode deployments hosted on one domain, the plugin visits that app's deployment entry. Third-party services receive only the domain. Other paths are sent to the original site only when **Allow specific-page discovery** is enabled or the user clicks **Load page-specific candidates**. All path requests omit query parameters, fragments, Cookie, Authorization, and Referer headers, and icons from authentication redirects are discarded.
 
@@ -126,14 +126,16 @@ The idea of displaying icons before links and the original need for this plugin 
 
 ## Recent updates
 
+### 0.5.9
+
+- Retry temporary network failures sooner and verify icons in open documents first. Direct mode limits external requests, and closing the picker cancels discovery.
+- Keep existing icons during refresh and protect pinned icons from temporary read failures. Recheck monograms less often and preserve retry cooldowns across restarts.
+- Verify local icons concurrently, skip unrelated typing changes, batch cache and style updates, and limit network waits and concurrent file deletions.
+- Refresh NoCode deployment icons from their public entry even without the original link. Fix icon retrieval for public domains starting with fc or fd.
+
 ### 0.5.8
 
 - Align the privacy and route-scoped pinning documentation with the behavior already shipped in v0.5.7.
 - Update the build lockfile to the patched Nano ID 3.3.18 dependency; plugin runtime behavior is unchanged.
-
-### 0.5.7
-
-- Keep public NoCode deployments on shared hosting domains in separate route-scoped caches and discover each app's declared favicon.
-- Probe common root icon files such as `/favicon.svg`, `/favicon.png`, and `/apple-touch-icon.png` before falling back to `/favicon.ico` or third-party services.
 
 See [GitHub Releases](https://github.com/Acetab/auto-favicon/releases) for the complete version history.

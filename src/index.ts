@@ -1,6 +1,7 @@
 import { confirm, Dialog, Menu, Plugin, Setting, showMessage } from "siyuan";
 import "./style.css";
 import {
+  createMonogram,
   discoverIconCandidates,
   isDecodableImage,
   parentDomainOf,
@@ -18,6 +19,7 @@ import { safePageDiscoveryUrl, scopeForUrl, scopeFromCacheKey, scopeMatchTarget,
 type CacheEntry = {
   url: string;
   fetchedAt: number;
+  temporary?: boolean;
   resolverVersion?: number;
   source?: string;
   targetUrl?: string;
@@ -53,6 +55,40 @@ type Settings = {
 
 const SETTINGS_FILE = "settings.json";
 const CACHE_FILE = "favicon-cache.json";
+class StorageTimeout extends Error {}
+
+async function bounded<T>(task: Promise<T>, name: string, ms = 10000): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([task, new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new StorageTimeout(name)), ms);
+    })]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+const RETRY_FILE = "favicon-retries.json";
+const MONOGRAM_RECHECK_DAYS = 90;
+const LOCAL_CONCURRENCY = 6;
+const LINK_SELECTOR = [
+  ".protyle-wysiwyg span[data-type~='a'][data-href]",
+  ".protyle-wysiwyg span[data-type~='url'][data-href]",
+  ".protyle-wysiwyg a[href]",
+  ".b3-typography a[href]",
+].join(",");
+type Cache = Record<string, CacheEntry>;
+type CacheEdit = {
+  apply: (next: Cache) => boolean;
+  resolve: (changed: boolean) => void;
+  reject: (error: unknown) => void;
+};
+
+async function forEachLimited<T>(items: T[], task: (item: T) => Promise<void>) {
+  let index = 0;
+  await Promise.all(Array.from({ length: Math.min(items.length, LOCAL_CONCURRENCY) }, async () => {
+    while (index < items.length) await task(items[index++]);
+  }));
+}
 const PUBLIC_DIR = "/data/public/auto-favicon";
 const PUBLIC_URL = "/public/auto-favicon";
 const RUNTIME_STYLE_ID = "auto-favicon-runtime-style";
@@ -82,15 +118,40 @@ const defaultSettings: Settings = {
 
 export default class AutoFaviconPlugin extends Plugin {
   private settings: Settings = { ...defaultSettings };
-  private cache: Record<string, CacheEntry> = {};
-  private pendingDomains = new Set<string>();
+  private cache: Cache = {};
+  private verified = new WeakSet<CacheEntry>();
+  private unavailable = new WeakSet<CacheEntry>();
+  private edits: CacheEdit[] = [];
+  private saving = false;
+  private commitTimer?: number;
+  private retryLocalTimer?: number;
+  private unloaded = false;
+  private readonly lifetime = new AbortController();
+  private automaticRequests = new AbortController();
+  private pendingRender?: Promise<void>;
+  private retrySaveTimer?: number;
+  private retrySaveQueue = Promise.resolve();
+  private retryTimer?: number;
+  private scanStartedAt?: number;
+  private linkScopes = new WeakMap<HTMLElement, { href: string; scope: LinkScope | null }>();
+  private externalIcons = new WeakMap<HTMLElement, { key: string; meaningful: boolean }>();
   private pendingFetches = new Map<string, {
     promise: Promise<boolean>;
     trigger: FetchTrigger;
     automaticGeneration: number;
+    cacheGeneration: number;
   }>();
   private failedDomains = new Map<string, number>();
   private iconRules = new Map<string, string>();
+  private ruleInputs = new Map<string, string>();
+  private routeFallbacks = new Map<string, Map<string, LinkScope>>();
+  private originAliases = new Map<string, string[]>();
+  private readonly stylesheetLoaded = (event: Event) => {
+    if (event.target instanceof Element && event.target.matches("link[rel='stylesheet']")) {
+      this.externalIcons = new WeakMap();
+      this.scheduleScan();
+    }
+  };
   private forceDomains = new Set<string>();
   private observer?: MutationObserver;
   private styleObserver?: MutationObserver;
@@ -101,15 +162,13 @@ export default class AutoFaviconPlugin extends Plugin {
   private cacheCountElement?: HTMLElement;
   private activeFetches = 0;
   private fetchWaiters: Array<() => void> = [];
-  private cacheSaveQueue: Promise<void> = Promise.resolve();
   private failureReasons = new Map<string, string>();
   private automaticFetchGeneration = 0;
   private cacheGeneration = 0;
-  private readonly inputListener = () => this.scheduleScan();
 
   async onload() {
     this.addToolbar();
-    const loadedSettings = await this.loadData(SETTINGS_FILE);
+    const loadedSettings = await bounded(this.loadData(SETTINGS_FILE), SETTINGS_FILE);
     const saved = (loadedSettings && typeof loadedSettings === "object" && !Array.isArray(loadedSettings)
       ? loadedSettings
       : {}) as Partial<Settings> & { preferDynamic?: boolean };
@@ -119,23 +178,45 @@ export default class AutoFaviconPlugin extends Plugin {
       linkIconMode: saved.linkIconMode ?? (saved.preferDynamic ? "auto" : "smart"),
       monogramOverrides: { ...defaultSettings.monogramOverrides, ...(saved.monogramOverrides ?? {}) },
     };
-    const loadedCache = await this.loadData(CACHE_FILE);
+    const [loadedCache, retries] = await Promise.all([
+      bounded(this.loadData(CACHE_FILE), CACHE_FILE),
+      bounded(this.loadData(RETRY_FILE), RETRY_FILE).catch(() => null),
+    ]);
+    if (this.unloaded) return;
+    if (retries && typeof retries === "object") {
+      const now = Date.now();
+      for (const [key, at] of Object.entries(retries)) {
+        if (typeof at === "number" && at <= now && now - at < FAILURE_COOLDOWN) this.failedDomains.set(key, at);
+      }
+      this.scheduleRetry();
+    }
     this.cache = loadedCache && typeof loadedCache === "object" && !Array.isArray(loadedCache)
       ? loadedCache as Record<string, CacheEntry>
       : {};
-    await this.sanitizeCachedTargets();
-    await this.migrateCacheEntries();
+    await this.normalizeCache();
+    if (this.unloaded) return;
     this.addSetting();
-    await this.rebuildRules();
+    await this.rebuildRules(true);
+    if (this.unloaded) return;
     this.startObserver();
     this.scheduleScan();
   }
 
   onunload() {
+    this.unloaded = true;
+    this.lifetime.abort();
+    this.automaticRequests.abort();
+    window.clearTimeout(this.expiryTimer);
+    window.clearTimeout(this.retryLocalTimer);
+    window.clearTimeout(this.commitTimer);
+    for (const edit of this.edits.splice(0)) edit.reject(new Error("plugin unloaded"));
+    this.cacheGeneration++;
     this.observer?.disconnect();
     this.styleObserver?.disconnect();
-    document.removeEventListener("input", this.inputListener, true);
-    if (this.scanTimer) window.clearTimeout(this.scanTimer);
+    document.head?.removeEventListener("load", this.stylesheetLoaded, true);
+    window.clearTimeout(this.scanTimer);
+    window.clearTimeout(this.retryTimer);
+    if (this.retrySaveTimer !== undefined) this.flushRetries();
     this.topBarElement?.remove();
     document.getElementById(RUNTIME_STYLE_ID)?.remove();
   }
@@ -144,28 +225,120 @@ export default class AutoFaviconPlugin extends Plugin {
     return String(this.i18n[key] ?? key);
   }
 
-  private saveCache() {
-    const snapshot = structuredClone(this.cache);
-    const save = this.cacheSaveQueue
-      .catch(() => undefined)
-      .then(() => this.saveData(CACHE_FILE, snapshot));
-    this.cacheSaveQueue = save;
-    return save;
+  // Publish a batch only after its index is durable. Failed batches leave the
+  // previous snapshot untouched, including when another edit is queued.
+  private async saveChecked(name: string, value: unknown) {
+    const result = await bounded(this.saveData(name, value), name);
+    if (result?.code !== 0) throw new Error(result?.msg || `Failed to save ${name}`);
+  }
+
+  private commitCache(apply: CacheEdit["apply"]) {
+    return new Promise<boolean>((resolve, reject) => {
+      if (this.unloaded) return reject(new Error("plugin unloaded"));
+      this.edits.push({ apply, resolve, reject });
+      this.scheduleCommit();
+    });
+  }
+
+  private scheduleCommit() {
+    if (this.saving || this.commitTimer !== undefined || !this.edits.length || this.unloaded) return;
+    // Fixed deadline from the first result. Continuous arrivals cannot starve a save.
+    const bulk = this.activeFetches > 0 && this.pendingFetches.size > MAX_CONCURRENT_FETCHES;
+    this.commitTimer = window.setTimeout(() => void this.flushCache(), bulk ? 350 : 25);
+  }
+
+  private async flushCache() {
+    this.commitTimer = undefined;
+    if (this.unloaded || this.saving) return;
+    this.saving = true;
+    try {
+      const batch = this.edits.splice(0);
+      try {
+        const next = { ...this.cache };
+        const changed = batch.map(({ apply }) => apply(next));
+        if (changed.some(Boolean)) {
+          await this.saveChecked(CACHE_FILE, next);
+          if (this.unloaded) throw new StorageTimeout("unloaded during save");
+          this.cache = next;
+        }
+        batch.forEach((edit, i) => edit.resolve(changed[i]));
+      } catch (error) {
+        batch.forEach((edit) => edit.reject(error));
+      }
+    } finally {
+      this.saving = false;
+      this.scheduleCommit();
+    }
+  }
+
+  private scheduleRetry() {
+    window.clearTimeout(this.retryTimer);
+    if (this.unloaded || !this.failedDomains.size) return;
+    let earliest = Infinity;
+    for (const at of this.failedDomains.values()) earliest = Math.min(earliest, at);
+    this.retryTimer = window.setTimeout(() => {
+      const now = Date.now();
+      for (const [key, at] of this.failedDomains) {
+        if (now - at >= FAILURE_COOLDOWN || at > now) {
+          this.failedDomains.delete(key);
+          this.failureReasons.delete(key);
+        }
+      }
+      this.retriesChanged();
+      this.scheduleScan();
+    }, Math.max(0, earliest + FAILURE_COOLDOWN - Date.now()));
+  }
+
+  private retriesChanged() {
+    this.scheduleRetry();
+    if (this.retrySaveTimer === undefined) this.retrySaveTimer = window.setTimeout(() => this.flushRetries(), 250);
+  }
+
+  private flushRetries() {
+    window.clearTimeout(this.retrySaveTimer);
+    this.retrySaveTimer = undefined;
+    const snapshot = Object.fromEntries(this.failedDomains);
+    this.retrySaveQueue = this.retrySaveQueue.then(async () => {
+      await this.saveChecked(RETRY_FILE, snapshot);
+    }).catch((error) => console.warn("[auto-favicon] Unable to save retry times", error));
+  }
+
+  private resetFailure(key: string) {
+    this.failureReasons.delete(key);
+    if (this.failedDomains.delete(key)) this.retriesChanged();
   }
 
   private sanitizeTargetUrl(targetUrl: string, domain: string) {
     try {
       const url = new URL(targetUrl);
-      if (url.protocol === "http:" || url.protocol === "https:") return `${url.origin}/`;
+      if (url.hostname === domain && (url.protocol === "http:" || url.protocol === "https:")) return `${url.origin}/`;
     } catch {
       // Fall through to a safe domain-only URL.
     }
     return `https://${domain}/`;
   }
 
-  private async sanitizeCachedTargets() {
+  private cachedTarget(scope: LinkScope, entry: CacheEntry) {
+    const origin = this.sanitizeTargetUrl(entry.targetUrl ?? "", scope.domain);
+    return scope.pathPrefix ? origin + scope.pathPrefix.slice(1) : origin;
+  }
+
+  private discoveryTarget(scope: LinkScope, targetUrl: string, allowFullPage: boolean) {
+    if (allowFullPage) return safePageDiscoveryUrl(targetUrl);
+    if (scope.discoverPage && scope.pathPrefix) {
+      return this.sanitizeTargetUrl(targetUrl, scope.domain) + scope.pathPrefix.slice(1);
+    }
+    return `https://${scope.domain}/`;
+  }
+
+  private async normalizeCache() {
     let changed = false;
     for (const [key, entry] of Object.entries(this.cache)) {
+      if (!entry || typeof entry.url !== "string" || !this.isLocalIcon(entry.url)) {
+        delete this.cache[key];
+        changed = true;
+        continue;
+      }
       const domain = entry.domain ?? key.split("::")[0];
       if (entry.domain !== domain) {
         entry.domain = domain;
@@ -178,11 +351,6 @@ export default class AutoFaviconPlugin extends Plugin {
         changed = true;
       }
     }
-    if (changed) await this.saveCache();
-  }
-
-  private async migrateCacheEntries() {
-    let changed = false;
     for (const entry of Object.values(this.cache)) {
       if (entry.pinned || entry.resolverVersion === RESOLVER_VERSION) continue;
       if (entry.source !== "generated monogram") {
@@ -190,7 +358,7 @@ export default class AutoFaviconPlugin extends Plugin {
         changed = true;
       }
     }
-    if (changed) await this.saveCache();
+    if (changed) await this.saveChecked(CACHE_FILE, this.cache);
   }
 
   private async acquireFetchSlot() {
@@ -205,6 +373,10 @@ export default class AutoFaviconPlugin extends Plugin {
     const next = this.fetchWaiters.shift();
     if (next) next();
     else this.activeFetches -= 1;
+    if (!this.activeFetches && this.commitTimer !== undefined && this.edits.length > 1) {
+      window.clearTimeout(this.commitTimer);
+      this.commitTimer = window.setTimeout(() => void this.flushCache(), 0);
+    }
   }
 
   private addSetting() {
@@ -447,8 +619,8 @@ export default class AutoFaviconPlugin extends Plugin {
 
     this.setting = new Setting({
       confirmCallback: async () => {
-        const previousMonogramSignature = this.monogramSignature(this.settings);
-        const wasPaused = this.settings.pauseAutomaticFetch;
+        const previousSettings = { ...this.settings };
+        const previousPolicy = this.fetchPolicy();
         this.settings.enabled = enabled.checked;
         this.settings.pauseAutomaticFetch = pauseAutomaticFetch.checked;
         this.settings.allowFullPageDiscovery = allowFullPageDiscovery.checked;
@@ -465,13 +637,13 @@ export default class AutoFaviconPlugin extends Plugin {
         this.settings.monogramOverrides = { ...draftOverrides };
         this.settings.iconSize = this.clamp(Number(iconSize.value), 0.7, 1.8, 1);
         this.settings.cacheDays = this.clamp(Number(cacheDays.value), 0, 365, 30);
-        if (previousMonogramSignature !== this.monogramSignature(this.settings)) {
-          await this.invalidateGeneratedMonograms();
+        if (previousPolicy !== this.fetchPolicy()) this.cancelAutomaticRequests();
+        await this.saveChecked(SETTINGS_FILE, this.settings);
+        if (this.monogramSignature(previousSettings) !== this.monogramSignature(this.settings)) {
+          await this.updateMonograms(previousSettings);
         }
-        if (!wasPaused && this.settings.pauseAutomaticFetch) this.automaticFetchGeneration += 1;
-        await this.saveData(SETTINGS_FILE, this.settings);
         await this.rebuildRules();
-        if (this.settings.enabled && !this.settings.pauseAutomaticFetch) this.scheduleScan();
+        this.scheduleScan();
       },
     });
     this.setting.addItem({
@@ -651,11 +823,12 @@ export default class AutoFaviconPlugin extends Plugin {
   }
 
   private async setEnabled(enabled: boolean) {
+    if (!enabled) this.cancelAutomaticRequests();
     this.settings.enabled = enabled;
     if (this.enabledInput) this.enabledInput.checked = enabled;
-    await this.saveData(SETTINGS_FILE, this.settings);
+    await this.saveChecked(SETTINGS_FILE, this.settings);
     await this.rebuildRules();
-    if (enabled && !this.settings.pauseAutomaticFetch) this.scheduleScan();
+    if (enabled) this.scheduleScan();
     showMessage(this.t(enabled ? "pluginEnabled" : "pluginDisabled"));
   }
 
@@ -663,7 +836,7 @@ export default class AutoFaviconPlugin extends Plugin {
     if (this.settings.linkIconMode === mode) return;
     this.settings.linkIconMode = mode;
     if (this.linkIconModeSelect) this.linkIconModeSelect.value = mode;
-    await this.saveData(SETTINGS_FILE, this.settings);
+    await this.saveChecked(SETTINGS_FILE, this.settings);
     await this.rebuildRules();
     this.scheduleScan();
     showMessage(this.t("modeChanged").replace("{mode}", this.t(mode === "smart" ? "linkIconSmart" : "linkIconAuto")));
@@ -694,17 +867,15 @@ export default class AutoFaviconPlugin extends Plugin {
   }
 
   private collectDocumentDomains(root?: Element | null) {
-    const selector = [
-      ".protyle-wysiwyg span[data-type~='a'][data-href]",
-      ".protyle-wysiwyg span[data-type~='url'][data-href]",
-      ".protyle-wysiwyg a[href]",
-      ".b3-typography a[href]",
-    ].join(",");
     const domains = new Map<string, { scope: LinkScope; targetUrl: string; elements: HTMLElement[] }>();
-    document.querySelectorAll<HTMLElement>(selector).forEach((element) => {
-      if (root && element !== root && !root.contains(element)) return;
+    (root ?? document).querySelectorAll<HTMLElement>(LINK_SELECTOR).forEach((element) => {
       const href = element.dataset.href ?? element.getAttribute("href") ?? "";
-      const scope = scopeForUrl(href);
+      const previous = this.linkScopes.get(element);
+      const scope = previous?.href === href ? previous.scope : scopeForUrl(href);
+      if (previous?.href !== href) {
+        this.linkScopes.set(element, { href, scope });
+        this.externalIcons.delete(element);
+      }
       if (!scope) return;
       const existing = domains.get(scope.key);
       if (existing) existing.elements.push(element);
@@ -714,8 +885,9 @@ export default class AutoFaviconPlugin extends Plugin {
   }
 
   private async refreshCurrentDocument() {
-    const domains = this.collectDocumentDomains(this.currentDocumentRoot());
-    if (domains.size === 0) {
+    const root = this.currentDocumentRoot();
+    const domains = root && this.collectDocumentDomains(root);
+    if (!domains?.size) {
       showMessage(this.t("noCurrentDomains"));
       return;
     }
@@ -729,7 +901,7 @@ export default class AutoFaviconPlugin extends Plugin {
       .filter(([, entry]) => !entry.pinned)
       .map(([key, entry]) => {
         const scope = scopeFromCacheKey(key, entry.domain, entry.pathPrefix);
-        const targetUrl = entry.targetUrl ?? `https://${scope.domain}${scope.pathPrefix ?? "/"}`;
+        const targetUrl = this.cachedTarget(scope, entry);
         return [key, { scope, targetUrl }] as const;
       }));
     if (targets.size === 0) {
@@ -751,7 +923,7 @@ export default class AutoFaviconPlugin extends Plugin {
     const failures: string[] = [];
     await Promise.all(items.map(async ([key, { scope, targetUrl }]) => {
       if (this.cachedIconForScope(scope)?.entry.pinned) skipped += 1;
-      else if (await this.fetchAndCache(scope, targetUrl, true, "manual")) success += 1;
+      else if (await this.fetchAndCache(scope, targetUrl, "manual")) success += 1;
       else {
         const reason = this.failureReasons.get(key);
         if (reason && failures.length < 3) failures.push(reason);
@@ -771,17 +943,21 @@ export default class AutoFaviconPlugin extends Plugin {
     showMessage(`${summary}${details}`);
   }
 
-  private async removeCachedDomain(key: string, save = true) {
+  private async removeCachedDomain(key: string, restorePinned = false) {
     const entry = this.cache[key];
-    if (entry) await this.removeCachedFile(entry.url);
-    delete this.cache[key];
-    this.failedDomains.delete(key);
-    this.iconRules.delete(key);
+    if (!entry || Boolean(entry.pinned) !== restorePinned) return false;
+    const removed = await this.commitCache((next) => {
+      if (next[key] !== entry) return false;
+      delete next[key];
+      return true;
+    });
+    if (!removed) return false;
+    this.resetFailure(key);
     this.forceDomains.delete(key);
-    if (save) await this.saveCache();
-    this.renderRules();
-    this.updateCacheCount();
-    if (!this.settings.pauseAutomaticFetch) this.scheduleScan();
+    await this.rebuildRules();
+    this.scheduleScan();
+    await this.removeCachedFile(entry.url);
+    return true;
   }
 
   private openCacheManager() {
@@ -866,7 +1042,7 @@ export default class AutoFaviconPlugin extends Plugin {
           rowActions.className = "fn__flex auto-favicon-cache-row-actions";
           rowActions.append(this.actionButton(this.t("chooseIcon"), "b3-button b3-button--text", () => {
             const current = this.collectDocumentDomains(this.currentDocumentRoot()).get(scope.key);
-            this.openIconPicker(scope, current?.targetUrl ?? entry.targetUrl ?? `https://${scope.domain}${scope.pathPrefix ?? "/"}`, render);
+            this.openIconPicker(scope, current?.targetUrl ?? this.cachedTarget(scope, entry), render);
           }));
           if (entry.pinned) {
             rowActions.append(this.actionButton(this.t("restoreAutomatic"), "b3-button b3-button--text", () => {
@@ -875,12 +1051,12 @@ export default class AutoFaviconPlugin extends Plugin {
           } else {
             rowActions.append(
               this.actionButton(this.t("refreshOne"), "b3-button b3-button--text", () => {
-              const current = this.collectDocumentDomains(this.currentDocumentRoot()).get(scope.key);
-              const targetUrl = current?.targetUrl ?? entry.targetUrl ?? `https://${scope.domain}${scope.pathPrefix ?? "/"}`;
-              void this.refreshDomains(new Map([[scope.key, { scope, targetUrl }]])).then((result) => {
-                this.showRefreshResult(result);
-                render();
-              });
+                const current = this.collectDocumentDomains(this.currentDocumentRoot()).get(scope.key);
+                const targetUrl = current?.targetUrl ?? this.cachedTarget(scope, entry);
+                void this.refreshDomains(new Map([[scope.key, { scope, targetUrl }]])).then((result) => {
+                  this.showRefreshResult(result);
+                  render();
+                });
               }),
               this.actionButton(this.t("deleteOne"), "b3-button b3-button--text", () => {
                 void this.removeCachedDomain(key).then(render);
@@ -935,15 +1111,13 @@ export default class AutoFaviconPlugin extends Plugin {
       showMessage(this.t("customIconInvalid"));
       return false;
     }
-    const pending = this.pendingFetches.get(selectedScope.key);
-    if (pending) await pending.promise;
-    const previous = this.cache[scope.key];
-    const replaced = selectedScope.key === scope.key ? undefined : this.cache[selectedScope.key];
+    let previous: CacheEntry | undefined;
+    let replaced: CacheEntry | undefined;
     let storedUrl: string | undefined;
     try {
-      storedUrl = await this.storeIcon(scope.key, blob, `-custom-${Date.now()}`);
+      storedUrl = await this.storeIcon(scope.key, blob, "custom");
       if (!await this.isStoredIconUsable(storedUrl)) throw new Error("custom icon could not be loaded back from SiYuan");
-      this.cache[scope.key] = {
+      const pinned: CacheEntry = {
         url: storedUrl,
         fetchedAt: Date.now(),
         resolverVersion: RESOLVER_VERSION,
@@ -955,63 +1129,54 @@ export default class AutoFaviconPlugin extends Plugin {
         pinned: true,
         includeSubdomains,
       };
-      if (selectedScope.key !== scope.key) delete this.cache[selectedScope.key];
-      try {
-        await this.saveCache();
-      } catch (error) {
-        if (previous) this.cache[scope.key] = previous;
-        else delete this.cache[scope.key];
-        if (replaced) this.cache[selectedScope.key] = replaced;
-        throw error;
-      }
-      if (previous && previous.url !== storedUrl) await this.removeCachedFile(previous.url);
-      if (replaced && replaced.url !== storedUrl && replaced.url !== previous?.url) await this.removeCachedFile(replaced.url);
-      this.failedDomains.delete(scope.key);
-      this.failedDomains.delete(selectedScope.key);
-      await this.rebuildRules();
-      if (!this.settings.pauseAutomaticFetch) this.scheduleScan();
-      this.updateCacheCount();
-      showMessage(this.t("customIconSaved").replace("{domain}", scope.domain));
-      return true;
-    } catch (error) {
-      if (storedUrl && storedUrl !== previous?.url) {
-        try {
-          await this.removeCachedFile(storedUrl);
-        } catch {
-          // Keep the original error as the useful diagnostic.
+      this.verified.add(pinned);
+      await this.commitCache((next) => {
+        previous = next[scope.key];
+        next[scope.key] = pinned;
+        if (selectedScope.key !== scope.key) {
+          replaced = next[selectedScope.key];
+          delete next[selectedScope.key];
         }
-      }
-      if (previous) this.cache[scope.key] = previous;
-      else delete this.cache[scope.key];
-      if (replaced) this.cache[selectedScope.key] = replaced;
+        return true;
+      });
+    } catch (error) {
+      if (storedUrl && !(error instanceof StorageTimeout)) await this.removeCachedFile(storedUrl);
       console.warn(`[auto-favicon] Unable to save custom icon for ${scope.key}`, error);
       showMessage(this.t("customIconSaveFailed"));
       return false;
     }
+    this.resetFailure(scope.key);
+    this.resetFailure(selectedScope.key);
+    await this.rebuildRules();
+    this.scheduleScan();
+    if (previous) await this.removeCachedFile(previous.url);
+    if (replaced && replaced.url !== previous?.url) await this.removeCachedFile(replaced.url);
+    showMessage(this.t("customIconSaved").replace("{domain}", scope.domain));
+    return true;
   }
 
   private async restoreAutomaticIcon(key: string) {
     const entry = this.cache[key];
-    if (!entry?.pinned) return;
-    await this.removeCachedFile(entry.url);
-    delete this.cache[key];
-    this.failedDomains.delete(key);
-    await this.saveCache();
-    await this.rebuildRules();
-    this.updateCacheCount();
-    if (!this.settings.pauseAutomaticFetch) this.scheduleScan();
+    if (!entry?.pinned || !await this.removeCachedDomain(key, true)) return;
     showMessage(this.t("automaticRestored").replace("{domain}", entry.domain ?? key.split("::")[0]));
   }
 
   private openIconPicker(selectedScope: LinkScope, targetUrl: string, afterChange: () => void) {
     const domain = selectedScope.domain;
     const objectUrls: string[] = [];
+    const picker = new AbortController();
+    const cancel = () => picker.abort();
+    this.lifetime.signal.addEventListener("abort", cancel, { once: true });
     const dialog = new Dialog({
       title: this.t("chooseIconFor").replace("{domain}", domain),
       content: '<div class="auto-favicon-picker"></div>',
       width: "min(720px, 92vw)",
       height: "min(620px, 82vh)",
-      destroyCallback: () => objectUrls.forEach((url) => URL.revokeObjectURL(url)),
+      destroyCallback: () => {
+        cancel();
+        this.lifetime.signal.removeEventListener("abort", cancel);
+        objectUrls.forEach((url) => URL.revokeObjectURL(url));
+      },
     });
     const root = dialog.element.querySelector<HTMLElement>(".auto-favicon-picker");
     if (!root) return;
@@ -1072,7 +1237,7 @@ export default class AutoFaviconPlugin extends Plugin {
     );
     root.append(controls);
     root.append(shareRow);
-    if (!this.settings.allowFullPageDiscovery && !selectedScope.discoverPage) root.append(loadPageCandidates);
+    if (!this.settings.allowFullPageDiscovery) root.append(loadPageCandidates);
     root.append(hint, status, grid);
 
     let saving = false;
@@ -1106,7 +1271,8 @@ export default class AutoFaviconPlugin extends Plugin {
       status.textContent = this.t("loadingCustomUrl");
       await this.acquireFetchSlot();
       try {
-        const resolved = await resolveIconUrl(value);
+        if (picker.signal.aborted || !root.isConnected) return;
+        const resolved = await resolveIconUrl(value, picker.signal);
         if (!resolved) {
           status.textContent = this.t("customIconInvalid");
           return;
@@ -1127,10 +1293,9 @@ export default class AutoFaviconPlugin extends Plugin {
       grid.replaceChildren();
       await this.acquireFetchSlot();
       try {
+        if (picker.signal.aborted || !root.isConnected) return;
         const discoverPage = allowFullPageDiscovery || Boolean(selectedScope.discoverPage);
-        const discoveryTarget = discoverPage
-          ? safePageDiscoveryUrl(targetUrl)
-          : `https://${selectedScope.domain}/`;
+        const discoveryTarget = this.discoveryTarget(selectedScope, targetUrl, allowFullPageDiscovery);
         const candidates = await discoverIconCandidates(discoveryTarget, {
           provider: this.settings.provider,
           providerPreset: this.settings.providerPreset,
@@ -1138,6 +1303,7 @@ export default class AutoFaviconPlugin extends Plugin {
           fallback: this.settings.fallbackMode,
           monogramStyle: this.monogramStyleFor(domain),
           scope: selectedScope,
+          signal: picker.signal,
           allowFullPageDiscovery: discoverPage,
         });
         if (!root.isConnected) return;
@@ -1182,7 +1348,7 @@ export default class AutoFaviconPlugin extends Plugin {
         loadPageCandidates.removeAttribute("disabled");
       }
     };
-    void loadCandidates(this.settings.allowFullPageDiscovery || Boolean(selectedScope.discoverPage));
+    void loadCandidates(this.settings.allowFullPageDiscovery);
   }
 
   private iconFormat(blob: Blob) {
@@ -1227,8 +1393,20 @@ export default class AutoFaviconPlugin extends Plugin {
     return parentDomainOf(domain) ?? domain;
   }
 
+  private fetchPolicy() {
+    const { enabled, pauseAutomaticFetch, allowFullPageDiscovery, provider, providerPreset, resolverMode, fallbackMode } = this.settings;
+    return JSON.stringify([enabled, pauseAutomaticFetch, allowFullPageDiscovery, provider, providerPreset, resolverMode, fallbackMode]);
+  }
+
+  private cancelAutomaticRequests() {
+    this.automaticFetchGeneration++;
+    this.automaticRequests.abort();
+    this.automaticRequests = new AbortController();
+  }
+
   private monogramSignature(settings: Settings) {
     return JSON.stringify({
+      fallback: settings.fallbackMode,
       colorMode: settings.monogramColorMode,
       primary: settings.monogramPrimary,
       secondary: settings.monogramSecondary,
@@ -1238,39 +1416,104 @@ export default class AutoFaviconPlugin extends Plugin {
     });
   }
 
-  private async invalidateGeneratedMonograms() {
-    const generated = Object.entries(this.cache).filter(([, entry]) => entry.source === "generated monogram");
-    await Promise.all(generated.map(([, entry]) => this.removeCachedFile(entry.url)));
-    for (const [domain] of generated) {
-      delete this.cache[domain];
-      this.failedDomains.delete(domain);
-      this.iconRules.delete(domain);
+  private async dropAutomaticEntries(generatedOnly: boolean) {
+    this.cacheGeneration++;
+    this.cancelAutomaticRequests();
+    const removed: [string, CacheEntry][] = [];
+    await this.commitCache((next) => {
+      for (const [key, entry] of Object.entries(next)) {
+        if (entry.pinned || (generatedOnly && entry.source !== "generated monogram")) continue;
+        removed.push([key, entry]);
+        delete next[key];
+      }
+      return removed.length > 0;
+    });
+    if (generatedOnly) {
+      for (const [key] of removed) this.resetFailure(key);
+    } else {
+      this.failedDomains.clear();
+      this.failureReasons.clear();
+      this.retriesChanged();
+      this.forceDomains.clear();
     }
-    this.renderRules();
-    await this.saveCache();
-    this.updateCacheCount();
+    await this.rebuildRules();
+    this.scheduleScan();
+    await forEachLimited(removed, ([, entry]) => this.removeCachedFile(entry.url));
   }
 
-  private async clearCache() {
-    this.cacheGeneration += 1;
-    const pinned = Object.fromEntries(Object.entries(this.cache).filter(([, entry]) => entry.pinned));
-    const removable = Object.values(this.cache).filter((entry) => !entry.pinned);
-    await Promise.all(removable.map(({ url }) => this.removeCachedFile(url)));
-    this.cache = pinned;
-    this.failedDomains.clear();
-    this.iconRules.clear();
-    this.forceDomains.clear();
-    await this.saveCache();
-    await this.rebuildRules();
-    if (!this.settings.pauseAutomaticFetch) this.scheduleScan();
+  private async updateMonograms(before: Settings) {
+    if (this.settings.fallbackMode === "none") return this.dropAutomaticEntries(true);
+    this.cancelAutomaticRequests();
+    const changes = Object.entries(this.cache).filter(([key, entry]) => {
+      if (entry.pinned || entry.source !== "generated monogram") return false;
+      const domain = entry.domain ?? key.split("::")[0];
+      return JSON.stringify(this.monogramStyleFor(domain, before)) !== JSON.stringify(this.monogramStyleFor(domain));
+    });
+    const files: Array<{ key: string; previous: CacheEntry; entry: CacheEntry }> = [];
+    await forEachLimited(changes, async ([key, previous]) => {
+      const domain = previous.domain ?? key.split("::")[0];
+      let url: string | undefined;
+      try {
+        url = await this.storeIcon(key, createMonogram(domain, this.monogramStyleFor(domain)), "refresh");
+        if (!await this.isStoredIconUsable(url)) throw new Error("monogram verification failed");
+        const entry = { ...previous, url };
+        this.verified.add(entry);
+        files.push({ key, previous, entry });
+      } catch (error) {
+        if (url) await this.removeCachedFile(url);
+        console.warn("[auto-favicon] Unable to restyle monogram", error);
+      }
+    });
+    if (!files.length) return;
+    try {
+      await this.commitCache((next) => {
+        let changed = false;
+        for (const { key, previous, entry } of files) {
+          if (next[key] !== previous) continue;
+          next[key] = entry;
+          changed = true;
+        }
+        return changed;
+      });
+    } catch (error) {
+      if (!(error instanceof StorageTimeout)) await forEachLimited(files, ({ entry }) => this.removeCachedFile(entry.url));
+      throw error;
+    }
+    for (const { key, entry } of files) {
+      if (this.cache[key] === entry) this.setRule(scopeFromCacheKey(key, entry.domain, entry.pathPrefix), entry.url, entry.source);
+    }
+    await forEachLimited(files, ({ key, previous, entry }) =>
+      this.removeCachedFile(this.cache[key] === entry ? previous.url : entry.url));
+  }
+
+  private clearCache() {
+    return this.dropAutomaticEntries(false);
   }
 
   private startObserver() {
-    this.observer = new MutationObserver(() => this.scheduleScan());
+    document.head?.addEventListener("load", this.stylesheetLoaded, true);
+    const mayContainLink = (node: Node) => node instanceof Element &&
+      (node.matches(LINK_SELECTOR) || Boolean(node.querySelector(LINK_SELECTOR)));
+    this.observer = new MutationObserver((mutations) => {
+      if (!this.settings.enabled) return;
+      for (const mutation of mutations) {
+        if (mutation.type === "attributes") {
+          const element = mutation.target as HTMLElement;
+          if (!element.matches("a, span") || !element.closest(".protyle-wysiwyg, .b3-typography")) continue;
+          this.externalIcons.delete(element);
+        } else {
+          const removedLink = mutation.target instanceof Element && mutation.target.closest(".protyle-wysiwyg, .b3-typography")
+            && [...mutation.removedNodes].some((node) => node instanceof Element &&
+              (node.matches("a[href], span[data-href]") || node.querySelector("a[href], span[data-href]")));
+          if (!removedLink && ![...mutation.addedNodes].some(mayContainLink)) continue;
+        }
+        this.scheduleScan();
+        break;
+      }
+    });
     this.observer.observe(document.body, {
       childList: true,
       subtree: true,
-      characterData: true,
       attributes: true,
       attributeFilter: ["data-href", "href", "data-type"],
     });
@@ -1280,10 +1523,14 @@ export default class AutoFaviconPlugin extends Plugin {
         if (target?.closest(`#${RUNTIME_STYLE_ID}`)) return false;
         if (target?.matches("style, link[rel='stylesheet']")) return true;
         return [...mutation.addedNodes, ...mutation.removedNodes].some((node) =>
-          node instanceof Element && (node.matches("style, link[rel='stylesheet']") || Boolean(node.querySelector("style, link[rel='stylesheet']"))),
+          node instanceof Element && node.id !== RUNTIME_STYLE_ID &&
+          (node.matches("style, link[rel='stylesheet']") || Boolean(node.querySelector("style, link[rel='stylesheet']"))),
         );
       });
-      if (externalStyleChanged) this.scheduleScan();
+      if (externalStyleChanged) {
+        this.externalIcons = new WeakMap();
+        this.scheduleScan();
+      }
     });
     this.styleObserver.observe(document.head, {
       childList: true,
@@ -1291,102 +1538,136 @@ export default class AutoFaviconPlugin extends Plugin {
       attributes: true,
       attributeFilter: ["href"],
     });
-    document.addEventListener("input", this.inputListener, true);
   }
 
   private scheduleScan() {
-    if (this.scanTimer) window.clearTimeout(this.scanTimer);
-    this.scanTimer = window.setTimeout(() => this.scanLinks(), 250);
+    if (!this.settings.enabled || this.unloaded) return;
+    this.scanStartedAt ??= Date.now();
+    window.clearTimeout(this.scanTimer);
+    const delay = Math.min(250, Math.max(0, this.scanStartedAt + 1000 - Date.now()));
+    this.scanTimer = window.setTimeout(() => {
+      this.scanStartedAt = undefined;
+      this.scanLinks();
+    }, delay);
+  }
+
+  private expiryTimer?: number;
+  private nextExpiry = Infinity;
+
+  private scheduleExpiry(at: number) {
+    if (at >= this.nextExpiry || this.settings.pauseAutomaticFetch || !this.settings.enabled || this.unloaded) return;
+    this.nextExpiry = at;
+    window.clearTimeout(this.expiryTimer);
+    this.expiryTimer = window.setTimeout(() => {
+      this.nextExpiry = Infinity;
+      this.scheduleScan();
+    }, Math.min(2_147_483_647, Math.max(1, at - Date.now())));
   }
 
   private scanLinks() {
-    if (!this.settings.enabled) return;
+    if (!this.settings.enabled || this.unloaded) return;
     const domains = this.collectDocumentDomains();
-
-    const runtimeStyle = document.getElementById(RUNTIME_STYLE_ID) as HTMLStyleElement | null;
-    const previousRules = runtimeStyle?.textContent ?? "";
-    if (runtimeStyle) runtimeStyle.textContent = "";
+    // Match the literal spelling in the editor as well as the canonical hostname.
+    // Keep only origins, never a document path or credentials.
+    this.originAliases.clear();
+    for (const [key, { scope, elements }] of domains) {
+      const aliases = new Set<string>();
+      for (const element of elements) {
+        const href = this.linkScopes.get(element)?.href ?? "";
+        const origin = href.match(/^https?:\/\/[^/?#]+/i)?.[0];
+        if (origin && !origin.includes("@") && origin.toLowerCase().split("//")[1] !== scope.domain) aliases.add(origin);
+      }
+      if (aliases.size) this.originAliases.set(key, [...aliases]);
+    }
+    // Only inspect new links or changed external styles. Disable the sheet
+    // temporarily so our own icons do not obscure Link Icon or theme icons.
+    const sheet = (document.getElementById(RUNTIME_STYLE_ID) as HTMLStyleElement | null)?.sheet;
+    const wasDisabled = sheet?.disabled ?? false;
+    let probing = false;
     try {
       domains.forEach(({ elements }, key) => {
-        if (this.externalIconState(elements) === "meaningful") this.forceDomains.delete(key);
+        const meaningful = elements.some((element) => {
+          const cached = this.externalIcons.get(element);
+          if (cached?.key === key) return cached.meaningful;
+          if (sheet && !probing) {
+            sheet.disabled = true;
+            probing = true;
+          }
+          const background = getComputedStyle(element, "::before").backgroundImage;
+          const meaningful = Boolean(background && background !== "none" && background !== 'url("")'
+            && !background.includes("plugins/link-icon/icon/net2.svg"));
+          this.externalIcons.set(element, { key, meaningful });
+          return meaningful;
+        });
+        if (meaningful) this.forceDomains.delete(key);
         else this.forceDomains.add(key);
       });
     } finally {
-      if (runtimeStyle) runtimeStyle.textContent = previousRules;
+      if (sheet && probing) sheet.disabled = wasDisabled;
     }
 
     let rulesChanged = false;
+    let nextExpiry = Infinity;
     domains.forEach(({ scope, targetUrl }, key) => {
-      const cachedMatch = this.cachedIconForScope(scope);
-      if (cachedMatch) {
-        const { cacheKey, entry: cached } = cachedMatch;
-        if (!this.settings.pauseAutomaticFetch && !this.isCacheEntryFresh(cached)) {
-          void this.expireCachedDomain(cacheKey, cached);
+      const match = this.cachedIconForScope(scope);
+      if (match) {
+        const { cacheKey, entry } = match;
+        if (!this.unavailable.has(entry)) {
+          if (cacheKey !== key) this.trackFallback(cacheKey, scope);
+          if (this.updateRule(scope, entry.url, entry.source)) rulesChanged = true;
+        }
+        if (entry.pinned) return;
+        if (cacheKey === key && this.isCacheEntryFresh(entry)) {
+          nextExpiry = Math.min(nextExpiry, this.expiresAt(entry));
           return;
         }
-        const rule = this.createRule(scope, cached.url, cached.source);
-        if (this.iconRules.get(key) !== rule) {
-          this.iconRules.set(key, rule);
-          rulesChanged = true;
-        }
-        if (cacheKey === key || cached.pinned || this.settings.pauseAutomaticFetch) return;
       }
-      if (this.settings.pauseAutomaticFetch) return;
-      const failedAt = this.failedDomains.get(key);
-      if (failedAt && Date.now() - failedAt < FAILURE_COOLDOWN) return;
+      if (this.settings.pauseAutomaticFetch || this.failedDomains.has(key)) return;
       void this.fetchAndCache(scope, targetUrl);
     });
     if (rulesChanged) this.renderRules();
+    window.clearTimeout(this.expiryTimer);
+    this.nextExpiry = Infinity;
+    this.scheduleExpiry(nextExpiry);
   }
 
-  private externalIconState(elements: HTMLElement[]): "meaningful" | "placeholder" | "none" {
-    let placeholder = false;
-    for (const element of elements) {
-      const background = getComputedStyle(element, "::before").backgroundImage;
-      if (!background || background === "none" || background === 'url("")') continue;
-      if (background.includes("plugins/link-icon/icon/net2.svg")) placeholder = true;
-      else return "meaningful";
-    }
-    return placeholder ? "placeholder" : "none";
-  }
-
-  private cachedIconForScope(scope: LinkScope) {
-    const exact = this.cache[scope.key];
+  private cachedIconForScope(scope: LinkScope, cache = this.cache) {
+    const exact = cache[scope.key];
     if (exact?.pinned) return { cacheKey: scope.key, entry: exact };
-    const domainPinned = scope.routeKey ? this.cache[scope.domain] : undefined;
+    const domainPinned = scope.routeKey ? cache[scope.domain] : undefined;
     if (domainPinned?.pinned) return { cacheKey: scope.domain, entry: domainPinned };
     let parent = this.shareDomainFor(scope.domain);
     while (parent && parent !== scope.domain) {
-      const shared = this.cache[parent];
+      const shared = cache[parent];
       if (shared?.pinned && shared.includeSubdomains) return { cacheKey: parent, entry: shared };
       const next = this.shareDomainFor(parent);
       if (next === parent) break;
       parent = next;
     }
     if (exact) return { cacheKey: scope.key, entry: exact };
-    const domainFallback = scope.routeKey ? this.cache[scope.domain] : undefined;
+    const domainFallback = scope.routeKey ? cache[scope.domain] : undefined;
     return domainFallback ? { cacheKey: scope.domain, entry: domainFallback } : null;
   }
 
   private fetchAndCache(
     scope: LinkScope,
     targetUrl: string,
-    preserveExisting = false,
     trigger: FetchTrigger = "automatic",
   ): Promise<boolean> {
-    if (trigger === "automatic" && this.settings.pauseAutomaticFetch) return Promise.resolve(false);
+    if (this.unloaded || this.cachedIconForScope(scope)?.entry.pinned ||
+      (trigger === "automatic" && (this.settings.pauseAutomaticFetch || !this.settings.enabled))) return Promise.resolve(false);
     const pending = this.pendingFetches.get(scope.key);
     if (pending) {
       const supersedesInvalidatedAutomatic = pending.trigger === "automatic"
         && pending.automaticGeneration !== this.automaticFetchGeneration;
       return (trigger === "manual" && pending.trigger === "automatic") || supersedesInvalidatedAutomatic
-        ? pending.promise.then(() => this.fetchAndCache(scope, targetUrl, preserveExisting, trigger))
+        || pending.cacheGeneration !== this.cacheGeneration
+        ? pending.promise.then(() => this.fetchAndCache(scope, targetUrl, trigger))
         : pending.promise;
     }
     const request = this.runFetchAndCache(
       scope,
       targetUrl,
-      preserveExisting,
       trigger,
       this.automaticFetchGeneration,
       this.cacheGeneration,
@@ -1395,6 +1676,7 @@ export default class AutoFaviconPlugin extends Plugin {
       promise: request,
       trigger,
       automaticGeneration: this.automaticFetchGeneration,
+      cacheGeneration: this.cacheGeneration,
     });
     void request.finally(() => {
       if (this.pendingFetches.get(scope.key)?.promise === request) this.pendingFetches.delete(scope.key);
@@ -1405,121 +1687,91 @@ export default class AutoFaviconPlugin extends Plugin {
   private async runFetchAndCache(
     scope: LinkScope,
     targetUrl: string,
-    preserveExisting: boolean,
     trigger: FetchTrigger,
     automaticGeneration: number,
     cacheGeneration: number,
   ) {
     const previous = this.cache[scope.key];
+    const displayed = this.cachedIconForScope(scope)?.entry;
     let storedUrl: string | undefined;
+    let slotHeld = true;
     let stage = "resolve";
-    let cacheUpdated = false;
-    let previousRemoved = false;
-    let discarded = false;
-    const invalidated = () => cacheGeneration !== this.cacheGeneration
+    const invalidated = () => this.unloaded || cacheGeneration !== this.cacheGeneration
+      || this.cache[scope.key] !== previous || this.cachedIconForScope(scope)?.entry.pinned
       || (trigger === "automatic" && (
         automaticGeneration !== this.automaticFetchGeneration
-        || this.settings.pauseAutomaticFetch
+        || this.settings.pauseAutomaticFetch || !this.settings.enabled
       ));
-    const ensureActive = () => {
-      if (!invalidated()) return;
-      discarded = true;
-      throw new Error("fetch result discarded because automatic retrieval or cache state changed");
-    };
-    this.pendingDomains.add(scope.key);
     await this.acquireFetchSlot();
     try {
-      ensureActive();
+      if (invalidated()) return false;
       const discoverPage = this.settings.allowFullPageDiscovery || Boolean(scope.discoverPage);
-      const discoveryTarget = discoverPage
-        ? safePageDiscoveryUrl(targetUrl)
-        : `https://${scope.domain}/`;
+      const discoveryTarget = this.discoveryTarget(scope, targetUrl, this.settings.allowFullPageDiscovery);
       const resolved = await resolveBestIcon(discoveryTarget, {
         provider: this.settings.provider,
         providerPreset: this.settings.providerPreset,
         mode: this.settings.resolverMode,
-        fallback: this.settings.fallbackMode,
+        fallback: displayed && displayed.source !== "generated monogram"
+          ? "none" : this.settings.fallbackMode,
         monogramStyle: this.monogramStyleFor(scope.domain),
         scope,
         allowFullPageDiscovery: discoverPage,
+        signal: trigger === "automatic" ? this.automaticRequests.signal : this.lifetime.signal,
       });
-      ensureActive();
+      if (invalidated()) return false;
       if (!resolved) throw new Error("no usable icon source returned an image");
-      const suffix = preserveExisting && previous ? `-refresh-${Date.now()}` : "";
       stage = "write";
-      const url = await this.storeIcon(scope.key, resolved.blob, suffix);
-      storedUrl = url;
-      ensureActive();
-      stage = "verify-write";
-      if (!await this.isStoredIconUsable(url)) {
-        throw new Error("cached icon could not be loaded back from SiYuan");
+      const reuse = resolved.source === "generated monogram" && previous?.source === resolved.source
+        && previous.resolverVersion === RESOLVER_VERSION && this.verified.has(previous);
+      const url = reuse ? previous.url : await this.storeIcon(scope.key, resolved.blob, "refresh");
+      if (!reuse) {
+        storedUrl = url;
+        stage = "verify-write";
+        if (!await this.isStoredIconUsable(url)) throw new Error("cached icon could not be loaded back from SiYuan");
       }
-      ensureActive();
-      stage = "update-cache";
-      this.cache[scope.key] = {
+      // A slow index write must not hold the network queue or limit a batch to four entries.
+      this.releaseFetchSlot();
+      slotHeld = false;
+      const entry: CacheEntry = {
         url,
         fetchedAt: Date.now(),
         resolverVersion: RESOLVER_VERSION,
         source: resolved.source,
+        temporary: resolved.temporary || undefined,
         targetUrl: this.sanitizeTargetUrl(targetUrl, scope.domain),
         domain: scope.domain,
         routeKey: scope.routeKey,
         pathPrefix: scope.pathPrefix,
       };
-      cacheUpdated = true;
+      this.verified.add(entry);
       stage = "save-cache";
-      try {
-        await this.saveCache();
-      } catch (error) {
-        if (previous) this.cache[scope.key] = previous;
-        else delete this.cache[scope.key];
-        throw error;
+      const committed = await this.commitCache((next) => {
+        if (invalidated() || next[scope.key] !== previous || this.cachedIconForScope(scope, next)?.entry.pinned) return false;
+        next[scope.key] = entry;
+        return true;
+      });
+      if (!committed) return false;
+      storedUrl = undefined;
+      this.resetFailure(scope.key);
+      if (!this.unloaded && this.cache[scope.key] === entry) {
+        this.setRule(scope, url, resolved.source);
+        this.scheduleExpiry(this.expiresAt(entry));
       }
-      ensureActive();
-      if (previous && previous.url !== url) {
-        try {
-          await this.removeCachedFile(previous.url);
-          previousRemoved = true;
-        } catch (error) {
-          console.warn(`[auto-favicon] Unable to remove old cache for ${scope.key}`, error);
-        }
-      }
-      stage = "apply";
-      this.updateCacheCount();
-      this.failedDomains.delete(scope.key);
-      this.failureReasons.delete(scope.key);
-      this.setRule(scope, url, resolved.source);
+      if (previous && previous.url !== url) await this.removeCachedFile(previous.url);
       return true;
     } catch (error) {
-      if (storedUrl && storedUrl !== previous?.url) {
-        try {
-          await this.removeCachedFile(storedUrl);
-        } catch {
-          // Keep the original error as the useful diagnostic.
-        }
-      }
-      if (cacheGeneration === this.cacheGeneration) {
-        if (previous && !previousRemoved) this.cache[scope.key] = previous;
-        else delete this.cache[scope.key];
-        if (cacheUpdated) {
-          try {
-            await this.saveCache();
-          } catch {
-            // A later explicit cache operation remains authoritative.
-          }
-        }
-      }
-      this.updateCacheCount();
-      if (discarded || invalidated()) return false;
+      // The kernel may have written the index even when its response timed out.
+      // Keep both files while the result is unknown.
+      if (error instanceof StorageTimeout) storedUrl = undefined;
+      if (invalidated()) return false;
       console.warn(`[auto-favicon] Unable to cache ${scope.key}`, error);
       this.failureReasons.set(scope.key, `${scope.key} · ${stage} · ${this.errorText(error)}`);
       this.failedDomains.set(scope.key, Date.now());
-      // Do not create a pseudo-element when no verified image exists. This
-      // prevents an empty gap and lets link-icon keep its own valid icon.
+      this.retriesChanged();
       return false;
     } finally {
-      this.releaseFetchSlot();
-      this.pendingDomains.delete(scope.key);
+      if (slotHeld) this.releaseFetchSlot();
+      if (storedUrl) await this.removeCachedFile(storedUrl);
     }
   }
 
@@ -1532,16 +1784,17 @@ export default class AutoFaviconPlugin extends Plugin {
     }
   }
 
-  private async storeIcon(domain: string, blob: Blob, suffix = ""): Promise<string> {
+  private async storeIcon(domain: string, blob: Blob, kind: "refresh" | "custom"): Promise<string> {
     const extension = this.extensionFor(blob.type);
-    const safeName = domain.replace(/[^a-z0-9.-]/gi, "_");
-    const filename = `${safeName}${suffix}.${extension}`;
+    const safeName = domain.replace(/[^a-z0-9.-]/gi, "_").slice(0, 180);
+    const unique = crypto.getRandomValues(new Uint32Array(3)).join("-");
+    const filename = `${safeName}-${kind}-${unique}.${extension}`;
     const form = new FormData();
     form.append("path", `${PUBLIC_DIR}/${filename}`);
     form.append("isDir", "false");
-    form.append("modTime", String(Math.floor(Date.now() / 1000)));
+    form.append("modTime", String(Date.now()));
     form.append("file", new File([blob], filename, { type: blob.type }));
-    const response = await fetch("/api/file/putFile", { method: "POST", body: form });
+    const response = await fetch("/api/file/putFile", { method: "POST", body: form, signal: AbortSignal.timeout(15000) });
     const result = await response.json() as { code?: number; msg?: string };
     if (!response.ok || result.code !== 0) {
       throw new Error(result.msg ?? "could not write favicon cache");
@@ -1558,75 +1811,105 @@ export default class AutoFaviconPlugin extends Plugin {
     return "png";
   }
 
-  private monogramStyleFor(domain: string): MonogramStyle {
+  private monogramStyleFor(domain: string, settings = this.settings): MonogramStyle {
     const rootDomain = domain.startsWith("www.") ? domain.slice(4) : domain;
-    const override = this.settings.monogramOverrides[domain] ?? this.settings.monogramOverrides[rootDomain];
+    const override = settings.monogramOverrides[domain] ?? settings.monogramOverrides[rootDomain];
     if (override) return { colorMode: "custom", ...override };
     return {
-      colorMode: this.settings.monogramColorMode,
-      primary: this.settings.monogramPrimary,
-      secondary: this.settings.monogramSecondary,
-      text: this.settings.monogramText,
-      shape: this.settings.monogramShape,
+      colorMode: settings.monogramColorMode,
+      primary: settings.monogramPrimary,
+      secondary: settings.monogramSecondary,
+      text: settings.monogramText,
+      shape: settings.monogramShape,
     };
   }
 
+  private expiresAt(entry: CacheEntry) {
+    if (entry.pinned || this.settings.cacheDays <= 0) return Infinity;
+    if (entry.temporary) return entry.fetchedAt + FAILURE_COOLDOWN;
+    const days = entry.source === "generated monogram"
+      ? Math.max(MONOGRAM_RECHECK_DAYS, this.settings.cacheDays) : this.settings.cacheDays;
+    return entry.fetchedAt + days * 86400000;
+  }
+
   private isCacheEntryFresh(entry: CacheEntry) {
-    if (entry.pinned) return true;
-    const maxAge = this.settings.cacheDays > 0 ? this.settings.cacheDays * 86400000 : Infinity;
-    return Date.now() - entry.fetchedAt <= maxAge;
+    return entry.pinned || (!this.unavailable.has(entry) && entry.resolverVersion === RESOLVER_VERSION
+      && Date.now() < this.expiresAt(entry));
   }
 
-  private async expireCachedDomain(key: string, expected: CacheEntry) {
-    if (this.settings.pauseAutomaticFetch) return;
-    if (this.pendingDomains.has(key)) return;
-    this.pendingDomains.add(key);
-    try {
-      if (this.cache[key] !== expected) return;
-      await this.removeCachedFile(expected.url);
-      delete this.cache[key];
-      this.iconRules.delete(key);
-      this.renderRules();
-      await this.saveCache();
-      this.updateCacheCount();
-    } finally {
-      this.pendingDomains.delete(key);
-      if (!this.settings.pauseAutomaticFetch) this.scheduleScan();
+  private rebuildGeneration = 0;
+
+  private async rebuildRules(prioritizeOpen = false) {
+    const generation = ++this.rebuildGeneration;
+    window.clearTimeout(this.retryLocalTimer);
+    const active = () => !this.unloaded && generation === this.rebuildGeneration;
+    const visible = new Set<CacheEntry>();
+    if (prioritizeOpen && this.settings.enabled) {
+      for (const { scope } of this.collectDocumentDomains().values()) {
+        const match = this.cachedIconForScope(scope);
+        if (match) visible.add(match.entry);
+      }
     }
+    const unchecked = this.settings.enabled ? Object.values(this.cache).filter((entry) => !this.verified.has(entry)) : [];
+    const verify = async (entry: CacheEntry) => {
+      if (!active()) return;
+      const usable = await this.isStoredIconUsable(entry.url);
+      if (!active()) return;
+      if (usable) {
+        this.verified.add(entry);
+        this.unavailable.delete(entry);
+      } else {
+        this.verified.delete(entry);
+        this.unavailable.add(entry);
+      }
+    };
+    await forEachLimited(prioritizeOpen ? [...visible].filter((entry) => !this.verified.has(entry)) : unchecked, verify);
+    if (!active()) return;
+    this.applyVerifiedRules();
+    const finish = () => {
+      if (!active() || !this.settings.enabled) return;
+      if (Object.values(this.cache).some((entry) => this.unavailable.has(entry) && (entry.pinned || this.settings.pauseAutomaticFetch))) {
+        this.retryLocalTimer = window.setTimeout(() => {
+          void this.rebuildRules().then(() => this.scheduleScan());
+        }, 60_000);
+      }
+    };
+    const remaining = prioritizeOpen ? unchecked.filter((entry) => !visible.has(entry)) : [];
+    if (!remaining.length) return finish();
+    void forEachLimited(remaining, verify).then(() => {
+      if (!active()) return;
+      this.applyVerifiedRules();
+      this.scheduleScan();
+      finish();
+    });
   }
 
-  private async rebuildRules() {
+  private applyVerifiedRules() {
     this.iconRules.clear();
-    let cacheChanged = false;
+    this.ruleInputs.clear();
+    this.routeFallbacks.clear();
     if (this.settings.enabled) {
-      const entries = Object.entries(this.cache).sort(([a], [b]) => Number(a.includes("::")) - Number(b.includes("::")));
-      for (const [key, entry] of entries) {
-        if (entry.routeKey && this.cache[entry.domain ?? key.split("::")[0]]?.pinned) {
-          continue;
+      for (const [key, entry] of Object.entries(this.cache)) {
+        const scope = scopeFromCacheKey(key, entry.domain, entry.pathPrefix);
+        const effective = this.cachedIconForScope(scope)?.entry;
+        if (effective && this.verified.has(effective)) {
+          this.updateRule(scope, effective.url, effective.source);
         }
-        const pausedLegacyMonogram = this.settings.pauseAutomaticFetch
-          && entry.source === "generated monogram"
-          && entry.resolverVersion !== RESOLVER_VERSION;
-        const current = entry.pinned || entry.resolverVersion === RESOLVER_VERSION || pausedLegacyMonogram;
-        const fresh = this.settings.pauseAutomaticFetch || this.isCacheEntryFresh(entry);
-        if (current && fresh && await this.isStoredIconUsable(entry.url)) {
-          const scope = scopeFromCacheKey(key, entry.domain, entry.pathPrefix);
-          this.iconRules.set(key, this.createRule(scope, entry.url, entry.source));
-        } else {
-          await this.removeCachedFile(entry.url);
-          delete this.cache[key];
-          cacheChanged = true;
+      }
+      for (const { scope } of this.collectDocumentDomains().values()) {
+        const match = this.cachedIconForScope(scope);
+        if (match && match.cacheKey !== scope.key && this.verified.has(match.entry)) {
+          this.updateRule(scope, match.entry.url, match.entry.source);
+          this.trackFallback(match.cacheKey, scope);
         }
       }
     }
-    if (cacheChanged) await this.saveCache();
-    this.updateCacheCount();
     this.renderRules();
   }
 
   private async isStoredIconUsable(url: string) {
     try {
-      const response = await fetch(url, { cache: "no-store" });
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (!response.ok) return false;
       return await isDecodableImage(await response.blob());
     } catch {
@@ -1634,9 +1917,30 @@ export default class AutoFaviconPlugin extends Plugin {
     }
   }
 
+  private trackFallback(key: string, scope: LinkScope) {
+    const dependents = this.routeFallbacks.get(key) ?? new Map<string, LinkScope>();
+    dependents.set(scope.key, scope);
+    this.routeFallbacks.set(key, dependents);
+  }
+
+  private updateRule(scope: LinkScope, url: string, source?: string) {
+    const signature = JSON.stringify([url, source, this.settings.iconSize, this.settings.linkIconMode,
+      this.forceDomains.has(scope.key), scope.pathPrefix, this.originAliases.get(scope.key)]);
+    if (this.ruleInputs.get(scope.key) === signature) return false;
+    this.ruleInputs.set(scope.key, signature);
+    this.iconRules.set(scope.key, this.createRule(scope, url, source));
+    return true;
+  }
+
   private setRule(scope: LinkScope, url: string, source?: string) {
     if (!this.settings.enabled) return;
-    this.iconRules.set(scope.key, this.createRule(scope, url, source));
+    this.updateRule(scope, url, source);
+    const dependents = this.routeFallbacks.get(scope.key);
+    dependents?.forEach((child, key) => {
+      const match = this.cachedIconForScope(child);
+      if (match?.cacheKey === scope.key) this.updateRule(child, url, source);
+      else dependents.delete(key);
+    });
     this.renderRules();
   }
 
@@ -1648,12 +1952,15 @@ export default class AutoFaviconPlugin extends Plugin {
       [".protyle-wysiwyg a", "href"],
       [".b3-typography a", "href"],
     ] as const;
-    for (const protocol of ["https", "http"] as const) {
-      const match = scopeMatchTarget(scope, protocol);
+    const targets = [scopeMatchTarget(scope, "https"), scopeMatchTarget(scope, "http")];
+    for (const origin of this.originAliases.get(scope.key) ?? []) {
+      targets.push({ exact: origin + (scope.pathPrefix ?? ""), boundaries: ["/", "?", "#"] });
+    }
+    for (const match of targets) {
       for (const [element, attribute] of elements) {
-        selectors.push(`${element}[${attribute}=${this.cssString(match.exact)}]::before`);
+        selectors.push(`${element}[${attribute}=${this.cssString(match.exact)} i]::before`);
         for (const boundary of match.boundaries) {
-          selectors.push(`${element}[${attribute}^=${this.cssString(match.exact + boundary)}]::before`);
+          selectors.push(`${element}[${attribute}^=${this.cssString(match.exact + boundary)} i]::before`);
         }
       }
     }
@@ -1683,6 +1990,22 @@ export default class AutoFaviconPlugin extends Plugin {
   }
 
   private renderRules() {
+    if (this.unloaded || this.pendingRender) return;
+    this.pendingRender = new Promise<void>((resolve) => {
+      window.setTimeout(() => {
+        this.pendingRender = undefined;
+        try {
+          if (this.unloaded) return;
+          this.updateCacheCount();
+          this.writeRules();
+        } finally {
+          resolve();
+        }
+      }, 16);
+    });
+  }
+
+  private writeRules() {
     let style = document.getElementById(RUNTIME_STYLE_ID) as HTMLStyleElement | null;
     if (!style) {
       style = document.createElement("style");
@@ -1692,18 +2015,41 @@ export default class AutoFaviconPlugin extends Plugin {
     // Domain selectors intentionally come first. Route selectors are more
     // specific semantically but use the same CSS specificity, so they must be
     // rendered later to let /doc/ and /sheet/ coexist predictably.
-    style.textContent = [...this.iconRules.entries()]
+    const css = [...this.iconRules.entries()]
       .sort(([left], [right]) => Number(left.includes("::")) - Number(right.includes("::")))
       .map(([, rule]) => rule)
       .join("\n");
+    if (style.textContent !== css) style.textContent = css;
   }
 
+  private isLocalIcon(url: string) {
+    return url.startsWith(PUBLIC_URL + "/") && /^[a-z0-9_.-]+\.(?:svg|ico|webp|jpg|gif|png)$/i.test(url.slice(PUBLIC_URL.length + 1));
+  }
+
+  private activeRemovals = 0;
+  private removalWaiters: Array<() => void> = [];
+
   private async removeCachedFile(publicUrl: string) {
-    if (!publicUrl.startsWith(PUBLIC_URL)) return;
-    await fetch("/api/file/removeFile", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: `/data${publicUrl}` }),
-    });
+    if (!this.isLocalIcon(publicUrl)) return;
+    // Do not unlink the old file while the current stylesheet still points to it.
+    if (this.pendingRender) await this.pendingRender;
+    if (this.activeRemovals < LOCAL_CONCURRENCY) this.activeRemovals++;
+    else await new Promise<void>((resolve) => this.removalWaiters.push(resolve));
+    try {
+      const response = await fetch("/api/file/removeFile", {
+        signal: AbortSignal.timeout(10000),
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: `/data${publicUrl}` }),
+      });
+      const result = await response.json();
+      if (!response.ok || result.code !== 0) throw new Error(result.msg || "removeFile failed");
+    } catch (error) {
+      console.warn("[auto-favicon] Unable to clean up old icon", publicUrl, error);
+    } finally {
+      const next = this.removalWaiters.shift();
+      if (next) next();
+      else this.activeRemovals--;
+    }
   }
 }
